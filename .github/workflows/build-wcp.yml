@@ -1,0 +1,127 @@
+name: Build WCP (GameNative)
+
+on:
+  push:
+    branches: [ 'gn-*' ]
+  workflow_dispatch:
+
+env:
+  VERSION_NAME: 3.1-gn1
+  LLVM_MINGW: llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64
+
+jobs:
+  build-wcp:
+    runs-on: ubuntu-latest
+    container: archlinux/archlinux:base-devel
+
+    steps:
+    - name: Set up container
+      run: |
+        pacman -Syu --needed --noconfirm git meson ninja glslang zstd python python-pip wget
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        mkdir -p /opt/toolchains
+        cd /opt/toolchains
+        wget -q https://github.com/bylaws/llvm-mingw/releases/download/20250920/${LLVM_MINGW}.tar.xz
+        tar -xf ${LLVM_MINGW}.tar.xz
+        echo "/opt/toolchains/${LLVM_MINGW}/bin" >> $GITHUB_PATH
+
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Write ARM64EC cross file
+      run: |
+        mkdir -p gn
+        cat > gn/build-arm64ec.txt <<'XEOF'
+        [binaries]
+        c = 'arm64ec-w64-mingw32-clang'
+        cpp = 'arm64ec-w64-mingw32-clang++'
+        ar = 'arm64ec-w64-mingw32-ar'
+        strip = 'arm64ec-w64-mingw32-strip'
+        widl-mingw-tools-fallback = 'arm64ec-w64-mingw32-widl'
+
+        [properties]
+        needs_exe_wrapper = true
+
+        [built-in options]
+        c_args = ['-march=armv8.2-a','-mtune=cortex-x3']
+        cpp_args = ['-march=armv8.2-a','-mtune=cortex-x3']
+
+        [host_machine]
+        system = 'windows'
+        cpu_family = 'aarch64'
+        cpu = 'aarch64'
+        endian = 'little'
+        XEOF
+        sed -i 's/^        //' gn/build-arm64ec.txt
+        cat gn/build-arm64ec.txt
+        which widl x86_64-w64-mingw32-widl arm64ec-w64-mingw32-clang arm64ec-w64-mingw32-strip || true
+        glslang --version | head -3
+
+    - name: Build x64, x86, arm64ec
+      run: |
+        set -e
+        build() {
+          name="$1"; cross="$2"
+          meson setup --cross-file "$cross" --buildtype release -Denable_tests=false \
+            --prefix "$PWD/out/$name" --bindir "$name" --libdir "$name" --strip \
+            "build.$name"
+          ninja -C "build.$name" install
+        }
+        build x64 build-win64.txt
+        build x86 build-win32.txt
+        build arm64ec gn/build-arm64ec.txt
+        find out -name '*.dll' -exec ls -l {} +
+
+    - name: Package WCPs
+      run: |
+        set -e
+        pkg() {
+          name="$1"; sys32="$2"; vname="$3"; out="$4"
+          d="wcp/$name"
+          mkdir -p "$d/system32" "$d/syswow64"
+          cp out/$sys32/$sys32/d3d12.dll out/$sys32/$sys32/d3d12core.dll "$d/system32/"
+          cp out/x86/x86/d3d12.dll out/x86/x86/d3d12core.dll "$d/syswow64/"
+          cat > "$d/profile.json" <<JEOF
+        {
+          "type": "VKD3D",
+          "versionName": "$vname",
+          "versionCode": 0,
+          "description": "vkd3d-proton 3.1 + 563eb6ca (Turnip OpenExistingHeapFromAddress fix), built by GameNative",
+          "files": [
+            {
+              "source": "system32/d3d12.dll",
+              "target": "\${system32}/d3d12.dll"
+            },
+            {
+              "source": "system32/d3d12core.dll",
+              "target": "\${system32}/d3d12core.dll"
+            },
+            {
+              "source": "syswow64/d3d12.dll",
+              "target": "\${syswow64}/d3d12.dll"
+            },
+            {
+              "source": "syswow64/d3d12core.dll",
+              "target": "\${syswow64}/d3d12core.dll"
+            }
+          ]
+        }
+        JEOF
+          sed -i 's/^        //' "$d/profile.json"
+          python -c 'import json,sys; json.load(open(sys.argv[1]))' "$d/profile.json"
+          (cd "$d" && tar --owner=0 --group=0 --numeric-owner -cf - profile.json system32 syswow64) | zstd -19 -o "dist/$out"
+        }
+        mkdir -p dist
+        pkg x64 x64 "${VERSION_NAME}" "vkd3d-proton-${VERSION_NAME}.wcp"
+        pkg arm64ec arm64ec "${VERSION_NAME}-arm64ec" "vkd3d-proton-arm64ec-${VERSION_NAME}.wcp"
+        for f in dist/*.wcp; do echo "== $f"; zstd -dc "$f" | tar -tv; done
+        sha256sum dist/*.wcp
+
+    - name: Upload WCPs
+      uses: actions/upload-artifact@v4
+      with:
+        name: vkd3d-proton-${{ env.VERSION_NAME }}-wcp
+        path: dist/*.wcp
+        if-no-files-found: error
