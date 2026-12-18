@@ -3,6 +3,7 @@ name: Build WCP (GameNative)
 on:
   push:
     branches: [ 'gn-*' ]
+  pull_request:
   workflow_dispatch:
 
 env:
@@ -30,7 +31,34 @@ jobs:
       with:
         submodules: recursive
 
-    - name: Build x64, x86
+    - name: Write ARM64EC cross file
+      run: |
+        mkdir -p gn
+        cat > gn/build-arm64ec.txt <<'XEOF'
+        [binaries]
+        c = 'arm64ec-w64-mingw32-clang'
+        cpp = 'arm64ec-w64-mingw32-clang++'
+        ar = 'arm64ec-w64-mingw32-ar'
+        strip = 'arm64ec-w64-mingw32-strip'
+        windres = 'arm64ec-w64-mingw32-windres'
+        widl-mingw-tools-fallback = 'arm64ec-w64-mingw32-widl'
+
+        [properties]
+        needs_exe_wrapper = true
+
+        [built-in options]
+        c_args = ['-march=armv8.2-a','-mtune=cortex-x3']
+        cpp_args = ['-march=armv8.2-a','-mtune=cortex-x3']
+
+        [host_machine]
+        system = 'windows'
+        cpu_family = 'aarch64'
+        cpu = 'aarch64'
+        endian = 'little'
+        XEOF
+        sed -i 's/^        //' gn/build-arm64ec.txt
+
+    - name: Build x64, x86, arm64ec
       run: |
         set -e
         build() {
@@ -42,13 +70,16 @@ jobs:
         }
         build x64 build-win64.txt
         build x86 build-win32.txt
-        find out -name '*.dll' -exec ls -l {} +
+        build arm64ec gn/build-arm64ec.txt
+        for f in out/*/*/*.dll; do
+          echo "$f $(llvm-readobj --file-headers "$f" | grep -m1 'Machine:') $(sha256sum "$f" | cut -d' ' -f1)"
+        done
 
     - name: Package WCPs
       run: |
         set -e
         pkg() {
-          name="$1"; sys32="$2"; vname="$3"; out="$4"
+          name="$1"; sys32="$2"; vname="$3"; out="$4"; label="$5"
           d="wcp/$name"
           mkdir -p "$d/system32" "$d/syswow64"
           cp out/$sys32/$sys32/d3d12.dll out/$sys32/$sys32/d3d12core.dll "$d/system32/"
@@ -58,7 +89,7 @@ jobs:
           "type": "VKD3D",
           "versionName": "$vname",
           "versionCode": 0,
-          "description": "vkd3d-proton v3.2 (upstream 16ff748bd71a8662ac993fdf66f79370357608c4), unmodified, built by GameNative",
+          "description": "vkd3d-proton v3.2 (upstream 16ff748bd71a8662ac993fdf66f79370357608c4), unmodified, built by GameNative$label",
           "files": [
             {
               "source": "system32/d3d12.dll",
@@ -84,7 +115,8 @@ jobs:
           (cd "$d" && tar --owner=0 --group=0 --numeric-owner -cf - profile.json system32 syswow64) | zstd -19 -o "dist/$out"
         }
         mkdir -p dist
-        pkg x64 x64 "${VERSION_NAME}" "vkd3d-proton-${VERSION_NAME}.wcp"
+        pkg x64 x64 "${VERSION_NAME}" "vkd3d-proton-${VERSION_NAME}.wcp" ""
+        pkg arm64ec arm64ec "${VERSION_NAME}-arm64ec" "vkd3d-proton-${VERSION_NAME}-arm64ec.wcp" ", ARM64EC in system32 for ARM64EC Proton"
         for f in dist/*.wcp; do echo "== $f"; zstd -dc "$f" | tar -tv; done
         sha256sum dist/*.wcp
 
